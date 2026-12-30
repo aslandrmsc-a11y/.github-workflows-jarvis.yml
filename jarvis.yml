@@ -1,0 +1,407 @@
+name: Compilar Jarvis
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+      - name: Crear proyecto
+        run: |
+          mkdir -p app/src/main/java/com/example/jarvis
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include(":app")
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.7.3"
+              id("org.jetbrains.kotlin.android") version "2.0.21"
+          }
+          android {
+              namespace = "com.example.jarvis"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.example.jarvis"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.READ_CALENDAR" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
+              <application android:label="Jarvis" android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:windowSoftInputMode="adjustResize"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".Pantalla" android:foregroundServiceType="mediaProjection" />
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/jarvis/Pantalla.kt <<'EOF'
+          package com.example.jarvis
+
+          import android.app.*
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.graphics.PixelFormat
+          import android.hardware.display.DisplayManager
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.*
+          import android.util.Base64
+          import java.io.ByteArrayOutputStream
+
+          class Pantalla : Service() {
+              companion object {
+                  var foto: String? = null
+                  var visible = true
+                  val token = Any()
+                  val handler = Handler(Looper.getMainLooper())
+              }
+              private var proyeccion: MediaProjection? = null
+              private var ultima = 0L
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onStartCommand(i: Intent?, flags: Int, id: Int): Int {
+                  if (i == null || proyeccion != null) return START_NOT_STICKY
+                  getSystemService(NotificationManager::class.java).createNotificationChannel(
+                      NotificationChannel("p", "Pantalla", NotificationManager.IMPORTANCE_LOW))
+                  startForeground(1, Notification.Builder(this, "p")
+                      .setContentTitle("Jarvis está viendo tu pantalla")
+                      .setSmallIcon(android.R.drawable.ic_menu_view).build())
+                  val mp = getSystemService(MediaProjectionManager::class.java)
+                      .getMediaProjection(i.getIntExtra("codigo", 0), i.getParcelableExtra("datos")!!)
+                      ?: return START_NOT_STICKY
+                  proyeccion = mp
+                  mp.registerCallback(object : MediaProjection.Callback() {
+                      override fun onStop() { stopSelf() }
+                  }, handler)
+                  val m = resources.displayMetrics
+                  val w = m.widthPixels / 2
+                  val h = m.heightPixels / 2
+                  val lector = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+                  lector.setOnImageAvailableListener({ r ->
+                      val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                      val ahora = SystemClock.uptimeMillis()
+                      if (!visible && ahora - ultima > 500) {
+                          ultima = ahora
+                          val p = img.planes[0]
+                          val bmp = Bitmap.createBitmap(p.rowStride / p.pixelStride, h, Bitmap.Config.ARGB_8888)
+                          bmp.copyPixelsFromBuffer(p.buffer)
+                          val salida = ByteArrayOutputStream()
+                          Bitmap.createBitmap(bmp, 0, 0, w, h).compress(Bitmap.CompressFormat.JPEG, 70, salida)
+                          val b64 = Base64.encodeToString(salida.toByteArray(), Base64.NO_WRAP)
+                          // Espera para no guardar la animación de regreso a Jarvis
+                          handler.postAtTime({ foto = b64 }, token, ahora + 1200)
+                      }
+                      img.close()
+                  }, handler)
+                  mp.createVirtualDisplay("jarvis", w, h, m.densityDpi / 2,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, lector.surface, null, handler)
+                  return START_NOT_STICKY
+              }
+
+              override fun onDestroy() {
+                  handler.removeCallbacksAndMessages(token)
+                  foto = null
+                  proyeccion?.stop()
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/jarvis/MainActivity.kt <<'EOF'
+          package com.example.jarvis
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.ContentUris
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.media.projection.MediaProjectionManager
+          import android.os.Bundle
+          import android.provider.CalendarContract
+          import android.speech.RecognizerIntent
+          import android.speech.tts.TextToSpeech
+          import android.view.Gravity
+          import android.widget.*
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.text.Normalizer
+          import java.util.Date
+          import java.util.Locale
+
+          class MainActivity : Activity() {
+              private lateinit var chat: LinearLayout
+              private lateinit var scroll: ScrollView
+              private lateinit var caja: EditText
+              private lateinit var tts: TextToSpeech
+              private val historial = mutableListOf<JSONObject>()
+              private val datos by lazy { getSharedPreferences("jarvis", MODE_PRIVATE) }
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  chat = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  scroll = ScrollView(this).apply { addView(chat) }
+                  caja = EditText(this).apply { hint = "Escribe a Jarvis" }
+                  val botones = LinearLayout(this)
+                  fun boton(t: String, f: () -> Unit) = botones.addView(
+                      Button(this).apply { text = t; setOnClickListener { f() } },
+                      LinearLayout.LayoutParams(0, -2, 1f))
+                  boton("🎤") { escuchar() }
+                  boton("Enviar") {
+                      val t = caja.text.toString().trim()
+                      if (t.isNotEmpty()) { caja.setText(""); orden(t) }
+                  }
+                  boton("Pantalla") { compartir() }
+                  boton("⚙") { ajustes() }
+                  setContentView(LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(20, 20, 20, 20)
+                      addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+                      addView(caja)
+                      addView(botones)
+                  })
+                  tts = TextToSpeech(this) {
+                      tts.language = Locale("es", "US")
+                      tts.setPitch(0.8f)
+                      tts.voices?.firstOrNull { v -> v.name == datos.getString("voz", "") }
+                          ?.let { v -> tts.voice = v }
+                  }
+                  requestPermissions(arrayOf(Manifest.permission.READ_CALENDAR), 1)
+                  if (datos.getString("clave", "").isNullOrEmpty()) ajustes()
+              }
+
+              override fun onStart() {
+                  super.onStart()
+                  Pantalla.visible = true
+                  Pantalla.handler.removeCallbacksAndMessages(Pantalla.token)
+              }
+
+              override fun onStop() {
+                  Pantalla.visible = false
+                  super.onStop()
+              }
+
+              private fun burbuja(t: String, mio: Boolean): TextView {
+                  val v = TextView(this).apply {
+                      text = t
+                      textSize = 17f
+                      setTextColor(Color.WHITE)
+                      setPadding(30, 20, 30, 20)
+                      setBackgroundColor(Color.parseColor(if (mio) "#2F5D8C" else "#333333"))
+                  }
+                  val p = LinearLayout.LayoutParams(-2, -2)
+                  p.gravity = if (mio) Gravity.END else Gravity.START
+                  p.setMargins(0, 10, 0, 10)
+                  chat.addView(v, p)
+                  scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
+                  return v
+              }
+
+              private fun decir(t: String) {
+                  tts.speak(t.replace("*", "").take(3900), TextToSpeech.QUEUE_FLUSH, null, "j")
+              }
+
+              private fun escuchar() {
+                  tts.stop()
+                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-US")
+                  try { startActivityForResult(i, 1) }
+                  catch (e: Exception) { burbuja("No hay reconocimiento de voz", false) }
+              }
+
+              private fun compartir() {
+                  if (stopService(Intent(this, Pantalla::class.java))) {
+                      burbuja("Dejé de ver tu pantalla", false)
+                  } else {
+                      val m = getSystemService(MediaProjectionManager::class.java)
+                      startActivityForResult(m.createScreenCaptureIntent(), 2)
+                  }
+              }
+
+              override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+                  super.onActivityResult(req, res, data)
+                  if (res != RESULT_OK || data == null) return
+                  if (req == 1) {
+                      data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                          ?.firstOrNull()?.let { orden(it) }
+                  } else {
+                      startForegroundService(Intent(this, Pantalla::class.java)
+                          .putExtra("codigo", res).putExtra("datos", data))
+                      burbuja("Listo. Ve a la app que quieras, vuelve y pregúntame.", false)
+                  }
+              }
+
+              private fun limpiar(s: String) = Normalizer.normalize(s.lowercase(), Normalizer.Form.NFD)
+                  .replace(Regex("\\p{Mn}+"), "").trim().trimEnd('.')
+
+              private fun orden(t: String) {
+                  burbuja(t, true)
+                  val m = Regex("^(?:(?:oye )?jarvis,? )?(?:abre|abrir|habre) (?:la app |el |la )?(.+)")
+                      .find(limpiar(t))
+                  if (m != null) abrir(m.groupValues[1]) else preguntar(t)
+              }
+
+              private fun abrir(nombre: String) {
+                  val apps = packageManager.queryIntentActivities(
+                      Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+                  fun etiqueta(i: Int) = limpiar(apps[i].loadLabel(packageManager).toString())
+                  val i = apps.indices.firstOrNull { etiqueta(it) == nombre }
+                      ?: apps.indices.firstOrNull { etiqueta(it).contains(nombre) }
+                  val inicio = i?.let { packageManager.getLaunchIntentForPackage(apps[it].activityInfo.packageName) }
+                  val r = if (inicio != null) "Abriendo $nombre" else "No encontré $nombre"
+                  burbuja(r, false)
+                  decir(r)
+                  inicio?.let { startActivity(it) }
+              }
+
+              private fun agenda(): String {
+                  if (checkSelfPermission(Manifest.permission.READ_CALENDAR) != PackageManager.PERMISSION_GRANTED) return ""
+                  val ahora = System.currentTimeMillis()
+                  val uri = CalendarContract.Instances.CONTENT_URI.buildUpon()
+                  ContentUris.appendId(uri, ahora)
+                  ContentUris.appendId(uri, ahora + 7 * 86400000L)
+                  val sb = StringBuilder()
+                  contentResolver.query(uri.build(), arrayOf("title", "begin"), null, null, "begin ASC")?.use { c ->
+                      var n = 0
+                      while (c.moveToNext() && n++ < 15) sb.append("\n- ${c.getString(0)} (${Date(c.getLong(1))})")
+                  }
+                  return sb.toString()
+              }
+
+              private fun parte(t: String) = JSONObject().put("text", t)
+              private fun turno(rol: String, p: JSONArray) = JSONObject().put("role", rol).put("parts", p)
+
+              private fun preguntar(t: String) {
+                  val espera = burbuja("Pensando...", false)
+                  val clave = datos.getString("clave", "")!!
+                  val modelo = datos.getString("modelo", "gemini-3.5-flash-lite")!!
+                  val sistema = "Eres Jarvis, asistente personal. Responde en español, breve y claro. " +
+                      "Fecha: ${Date()}. Sobre el usuario: ${datos.getString("perfil", "")}. " +
+                      "Agenda de 7 días: ${agenda()}"
+                  val partes = JSONArray().put(parte(t))
+                  Pantalla.foto?.let {
+                      partes.put(JSONObject().put("inline_data",
+                          JSONObject().put("mime_type", "image/jpeg").put("data", it)))
+                  }
+                  val contenidos = JSONArray()
+                  historial.forEach { contenidos.put(it) }
+                  contenidos.put(turno("user", partes))
+                  val cuerpo = JSONObject()
+                      .put("system_instruction", JSONObject().put("parts", JSONArray().put(parte(sistema))))
+                      .put("contents", contenidos).toString()
+                  Thread {
+                      var ok = false
+                      val r = try {
+                          val c = URL("https://generativelanguage.googleapis.com/v1beta/models/$modelo:generateContent")
+                              .openConnection() as HttpURLConnection
+                          c.requestMethod = "POST"
+                          c.connectTimeout = 20000
+                          c.readTimeout = 60000
+                          c.doOutput = true
+                          c.setRequestProperty("Content-Type", "application/json")
+                          c.setRequestProperty("x-goog-api-key", clave)
+                          c.outputStream.use { it.write(cuerpo.toByteArray()) }
+                          if (c.responseCode == 200) {
+                              val ps = JSONObject(c.inputStream.bufferedReader().readText())
+                                  .getJSONArray("candidates").getJSONObject(0)
+                                  .getJSONObject("content").getJSONArray("parts")
+                              ok = true
+                              (0 until ps.length()).joinToString("") { ps.getJSONObject(it).optString("text") }
+                          } else "Error ${c.responseCode}: ${c.errorStream?.bufferedReader()?.readText()?.take(300)}"
+                      } catch (e: Exception) { "No pude responder: ${e.message}" }
+                      runOnUiThread {
+                          espera.text = r
+                          if (ok) {
+                              historial.add(turno("user", JSONArray().put(parte(t))))
+                              historial.add(turno("model", JSONArray().put(parte(r))))
+                              while (historial.size > 20) historial.removeAt(0)
+                              decir(r)
+                          }
+                          scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
+                      }
+                  }.start()
+              }
+
+              private fun ajustes() {
+                  fun campo(k: String, ayuda: String, def: String = "") = EditText(this).apply {
+                      hint = ayuda
+                      setText(datos.getString(k, def))
+                  }
+                  val clave = campo("clave", "Clave API de Gemini")
+                  val perfil = campo("perfil", "Sobre mí: nombre, gustos, cómo soy...")
+                  val modelo = campo("modelo", "Modelo", "gemini-3.5-flash-lite")
+                  val caja2 = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      addView(clave); addView(perfil); addView(modelo)
+                  }
+                  AlertDialog.Builder(this).setTitle("Ajustes").setView(caja2)
+                      .setPositiveButton("Guardar") { _, _ ->
+                          datos.edit().putString("clave", clave.text.toString().trim())
+                              .putString("perfil", perfil.text.toString())
+                              .putString("modelo", modelo.text.toString().trim()).apply()
+                      }
+                      .setNeutralButton("Cambiar voz") { _, _ -> otraVoz() }
+                      .show()
+              }
+
+              private fun otraVoz() {
+                  val voces = tts.voices?.filter { it.locale.language == "es" && !it.isNetworkConnectionRequired }
+                      ?.sortedBy { it.name }.orEmpty()
+                  if (voces.isEmpty()) return
+                  val v = voces[(voces.indexOfFirst { it.name == datos.getString("voz", "") } + 1) % voces.size]
+                  tts.voice = v
+                  datos.edit().putString("voz", v.name).apply()
+                  decir("Hola, soy Jarvis")
+              }
+
+              override fun onDestroy() {
+                  tts.shutdown()
+                  super.onDestroy()
+              }
+          }
+          EOF
+      - name: Compilar
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Jarvis-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
